@@ -2597,10 +2597,35 @@ class pdf_sponge2 extends ModelePDFFactures
 				$thirdparty = $object->thirdparty;
 			}
 
+			// Tiers et contact utilisés pour le bloc « Adressé à » (par défaut : comportement natif)
+			$billingthirdparty = $object->thirdparty;
+			$billingcontact = ($usecontact ? $object->contact : '');
+
+			// PROVISOIRE : facturation à la maison mère du tiers.
+			// Dolibarr (pdf_build_address) et le module einvoicing ne gèrent ni « Adressée à » ni la maison mère (fk_parent) :
+			// le XML CII est déjà adressé au siège par diamantutils (option DIAMANTUTILS_EINVOICE_PARENT).
+			// On aligne ici le PDF sur le XML : nom, adresse, SIRET et TVA du siège. La livraison reste à l'agence.
+			// À retirer quand le natif gérera la maison mère. Se désactive en coupant DIAMANTUTILS_EINVOICE_PARENT.
+			if (getDolGlobalInt('DIAMANTUTILS_EINVOICE_PARENT') && !empty($object->thirdparty->parent) && $object->thirdparty->parent > 0 && $object->thirdparty->parent != $object->thirdparty->id) {
+				$parentcompany = new Societe($this->db);
+				if ($parentcompany->fetch($object->thirdparty->parent) > 0 && !empty($parentcompany->idprof1)) {
+					$thirdparty = $parentcompany;
+					$billingthirdparty = $parentcompany;
+					if ($usecontact) {
+						// Copie en mémoire du contact de facturation (nom, e-mail inchangés), rattachée au siège :
+						// si le contact n'a pas d'adresse propre, pdf_build_address prend celle du siège et non celle de l'agence.
+						// Rien n'est écrit en base.
+						$billingcontact = clone $object->contact;
+						$billingcontact->socid = $parentcompany->id;
+						$billingcontact->thirdparty = $parentcompany;
+					}
+				}
+			}
+
 			$carac_client_name = pdfBuildThirdpartyName($thirdparty, $outputlangs);
 
 			$mode = 'target';
-			$carac_client = pdf_build_address($outputlangs, $this->emetteur, $object->thirdparty, ($usecontact ? $object->contact : ''), $usecontact, $mode, $object);
+			$carac_client = pdf_build_address($outputlangs, $this->emetteur, $billingthirdparty, $billingcontact, $usecontact, $mode, $object);
 
 			// Add billing contact email if not already included
 			if ($usecontact && !empty($object->contact->email) && strpos($carac_client, $object->contact->email) === false) {
