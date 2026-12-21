@@ -39,6 +39,8 @@ require_once DOL_DOCUMENT_ROOT.'/product/class/product.class.php';
 require_once DOL_DOCUMENT_ROOT.'/core/lib/company.lib.php';
 require_once DOL_DOCUMENT_ROOT.'/core/lib/functions2.lib.php';
 require_once DOL_DOCUMENT_ROOT.'/core/lib/pdf.lib.php';
+require_once DOL_DOCUMENT_ROOT.'/commande/class/commande.class.php';
+require_once DOL_DOCUMENT_ROOT.'/contact/class/contact.class.php';
 
 
 /**
@@ -117,6 +119,11 @@ class pdf_sponge2 extends ModelePDFFactures
 	 * @var int Category of operation
 	 */
 	public $categoryOfOperation = -1; // unknown by default
+
+	/**
+	 * @var array<string,mixed> Caches mémoire (maison mère, commandes, adresses de livraison) pour la génération en cours
+	 */
+	private $sponge2Cache = array();
 
 
 	/**
@@ -783,8 +790,10 @@ class pdf_sponge2 extends ModelePDFFactures
 
 							$pdf->startTransaction();
 
+							$sectionTitleHtml = $this->getSectionTitleText($object, $i, $outputlangs);
+
 							$pdf->writeHTMLCell($fullWidth, 0, $this->marge_gauche, $curY,
-								dol_htmlentitiesbr($object->lines[$i]->desc), 0, 1, true, true, 'L', true);
+								$sectionTitleHtml, 0, 1, true, true, 'L', true);
 							$pageposafter = $pdf->getPage();
 
 							if ($pageposafter > $pageposbefore) {	// There is a pagebreak
@@ -796,7 +805,7 @@ class pdf_sponge2 extends ModelePDFFactures
 								$pdf->SetFillColor(230, 230, 230);
 								$pdf->SetTextColor(0, 0, 60);
 								$pdf->writeHTMLCell($fullWidth, 0, $this->marge_gauche, $curY,
-									dol_htmlentitiesbr($object->lines[$i]->desc), 0, 1, true, true, 'L', true);
+									$sectionTitleHtml, 0, 1, true, true, 'L', true);
 
 								$pageposafter = $pdf->getPage();
 								$posyafter = $pdf->GetY();
@@ -2606,19 +2615,17 @@ class pdf_sponge2 extends ModelePDFFactures
 			// le XML CII est déjà adressé au siège par diamantutils (option DIAMANTUTILS_EINVOICE_PARENT).
 			// On aligne ici le PDF sur le XML : nom, adresse, SIRET et TVA du siège. La livraison reste à l'agence.
 			// À retirer quand le natif gérera la maison mère. Se désactive en coupant DIAMANTUTILS_EINVOICE_PARENT.
-			if (getDolGlobalInt('DIAMANTUTILS_EINVOICE_PARENT') && !empty($object->thirdparty->parent) && $object->thirdparty->parent > 0 && $object->thirdparty->parent != $object->thirdparty->id) {
-				$parentcompany = new Societe($this->db);
-				if ($parentcompany->fetch($object->thirdparty->parent) > 0 && !empty($parentcompany->idprof1)) {
-					$thirdparty = $parentcompany;
-					$billingthirdparty = $parentcompany;
-					if ($usecontact) {
-						// Copie en mémoire du contact de facturation (nom, e-mail inchangés), rattachée au siège :
-						// si le contact n'a pas d'adresse propre, pdf_build_address prend celle du siège et non celle de l'agence.
-						// Rien n'est écrit en base.
-						$billingcontact = clone $object->contact;
-						$billingcontact->socid = $parentcompany->id;
-						$billingcontact->thirdparty = $parentcompany;
-					}
+			$parentcompany = $this->getBillingParentCompany($object);
+			if ($parentcompany !== null) {
+				$thirdparty = $parentcompany;
+				$billingthirdparty = $parentcompany;
+				if ($usecontact) {
+					// Copie en mémoire du contact de facturation (nom, e-mail inchangés), rattachée au siège :
+					// si le contact n'a pas d'adresse propre, pdf_build_address prend celle du siège et non celle de l'agence.
+					// Rien n'est écrit en base.
+					$billingcontact = clone $object->contact;
+					$billingcontact->socid = $parentcompany->id;
+					$billingcontact->thirdparty = $parentcompany;
 				}
 			}
 
@@ -2778,6 +2785,265 @@ class pdf_sponge2 extends ModelePDFFactures
 	{
 		$showdetails = getDolGlobalInt('MAIN_GENERATE_DOCUMENTS_SHOW_FOOT_DETAILS', 0);
 		return pdf_pagefoot($pdf, $outputlangs, 'INVOICE_FREE_TEXT', $this->emetteur, $heightforqrinvoice + $this->marge_basse, $this->marge_gauche, $this->page_hauteur, $object, $showdetails, $hidefreetext, $this->page_largeur, $this->watermark);
+	}
+
+	/**
+	 * Maison mère à qui la facture est adressée (bloc « Adressé à »), ou null.
+	 * PROVISOIRE, lié à DIAMANTUTILS_EINVOICE_PARENT (voir _pagehead) : siège du tiers, s'il en a un et qu'il a un SIRET.
+	 *
+	 * @param	Facture		$object		Facture
+	 * @return	Societe|null			Maison mère, ou null si la facture est adressée au tiers lui-même
+	 */
+	protected function getBillingParentCompany($object)
+	{
+		if (!getDolGlobalInt('DIAMANTUTILS_EINVOICE_PARENT') || empty($object->thirdparty->parent) || $object->thirdparty->parent <= 0 || $object->thirdparty->parent == $object->thirdparty->id) {
+			return null;
+		}
+		$key = (int) $object->thirdparty->parent;
+		if (!array_key_exists($key, $this->sponge2Cache['parent'] ?? array())) {
+			$parentcompany = new Societe($this->db);
+			$this->sponge2Cache['parent'][$key] = ($parentcompany->fetch($key) > 0 && !empty($parentcompany->idprof1)) ? $parentcompany : null;
+		}
+		return $this->sponge2Cache['parent'][$key];
+	}
+
+	/**
+	 * Texte HTML du bandeau de section (ligne service 361 « Libelle_Cde »).
+	 * PROVISOIRE (constante SPONGE2_DELIVERY_IN_361) : sur les factures, ajoute sous la description
+	 * « Livraison : nom, adresse, CP ville » quand l'adresse de livraison de la commande diffère de l'adresse de facturation.
+	 * La description de la ligne n'est jamais modifiée (ni en mémoire, ni en base).
+	 *
+	 * @param	Facture		$object			Facture
+	 * @param	int			$i				Index de la ligne 361
+	 * @param	Translate	$outputlangs	Langue de sortie
+	 * @return	string						HTML à passer à writeHTMLCell
+	 */
+	private function getSectionTitleText($object, $i, $outputlangs)
+	{
+		$desc = (string) $object->lines[$i]->desc;
+
+		if (!getDolGlobalInt('SPONGE2_DELIVERY_IN_361') || $object->element != 'facture' || empty($object->lines[$i]->fk_product) || $object->lines[$i]->fk_product != 361) {
+			return dol_htmlentitiesbr($desc);
+		}
+
+		$deliveryLine = '';
+		$commande = $this->getSectionOrder($object, $i);
+		if ($commande !== null) {
+			$delivery = $this->getOrderDeliveryAddress($commande, $outputlangs);
+			if ($delivery !== null && $this->normalizeAddressForCompare($delivery) !== $this->normalizeAddressForCompare($this->getBillingAddressShown($object, $outputlangs))) {
+				$outputlangs->load('sponge2');
+				$label = $outputlangs->transnoentities('Sponge2DeliveryTo');
+				if ($label == 'Sponge2DeliveryTo') {	// Fichier de langue absent
+					$label = (substr($outputlangs->defaultlang, 0, 2) == 'fr' ? 'Livraison' : 'Delivery');
+				}
+				$deliveryLine = $label.' : '.$delivery['text'];
+			}
+		}
+
+		if ($deliveryLine === '') {
+			return dol_htmlentitiesbr($desc);
+		}
+
+		// Texte local au rendu : $object->lines[$i]->desc reste inchangé
+		if (dol_textishtml($desc)) {
+			return dol_htmlentitiesbr($desc).'<br>'.dol_htmlentities($deliveryLine);
+		}
+		$descBandeau = $desc."\n".$deliveryLine;
+		return dol_htmlentitiesbr($descBandeau);
+	}
+
+	/**
+	 * Commande correspondant à un bandeau 361.
+	 * Aucun lien natif ligne de facture → commande n'existe dans Dolibarr (llx_facturedet n'a pas de colonne d'origine,
+	 * fk_parent_line désigne une ligne parente de la même facture). Ordre de recherche :
+	 * 1. motif « Commande AAMM_NNN » dans la description du 361, puis dans celle de la ligne suivante ;
+	 * 2. sinon, la seule commande liée à la facture ;
+	 * 3. sinon rien.
+	 *
+	 * @param	Facture		$object		Facture
+	 * @param	int			$i			Index de la ligne 361
+	 * @return	Commande|null
+	 */
+	private function getSectionOrder($object, $i)
+	{
+		$linkedOrders = $this->getInvoiceLinkedOrders($object);
+
+		foreach (array($i, $i + 1) as $j) {
+			if (!isset($object->lines[$j])) {
+				continue;
+			}
+			if ($j != $i && !empty($object->lines[$j]->fk_product) && $object->lines[$j]->fk_product == 361) {
+				break;	// La ligne suivante est un autre bandeau : elle appartient à une autre commande
+			}
+			if (preg_match('/Commande\s+(\d{4}_\d{3})/', (string) $object->lines[$j]->desc, $reg)) {
+				$commande = $this->fetchOrderByRef($reg[1]);
+				// Garde-fou : la commande doit être liée à la facture ou appartenir au même tiers
+				if ($commande !== null && (isset($linkedOrders[$commande->id]) || $commande->socid == $object->socid)) {
+					return $commande;
+				}
+				return null;
+			}
+		}
+
+		if (count($linkedOrders) == 1) {
+			return reset($linkedOrders);
+		}
+
+		return null;
+	}
+
+	/**
+	 * Commandes clients liées à la facture (llx_element_element), indexées par id.
+	 *
+	 * @param	Facture		$object		Facture
+	 * @return	array<int,Commande>
+	 */
+	private function getInvoiceLinkedOrders($object)
+	{
+		$key = (int) $object->id;
+		if (!isset($this->sponge2Cache['linkedorders'][$key])) {
+			if (empty($object->linkedObjects) || !array_key_exists('commande', $object->linkedObjects)) {
+				$object->fetchObjectLinked();
+			}
+			$orders = array();
+			if (!empty($object->linkedObjects['commande'])) {
+				foreach ($object->linkedObjects['commande'] as $commande) {
+					$orders[(int) $commande->id] = $commande;
+					$this->sponge2Cache['orders'][$commande->ref] = $commande;
+				}
+			}
+			$this->sponge2Cache['linkedorders'][$key] = $orders;
+		}
+		return $this->sponge2Cache['linkedorders'][$key];
+	}
+
+	/**
+	 * Charge une commande client par sa référence (avec cache).
+	 *
+	 * @param	string		$ref	Référence Dolibarr (ex. 2603_023)
+	 * @return	Commande|null
+	 */
+	private function fetchOrderByRef($ref)
+	{
+		if (!array_key_exists($ref, $this->sponge2Cache['orders'] ?? array())) {
+			$commande = new Commande($this->db);
+			$this->sponge2Cache['orders'][$ref] = ($commande->fetch(0, $ref) > 0) ? $commande : null;
+		}
+		return $this->sponge2Cache['orders'][$ref];
+	}
+
+	/**
+	 * Adresse de livraison d'une commande : contact externe SHIPPING (avec cache par commande).
+	 *
+	 * @param	Commande	$commande		Commande
+	 * @param	Translate	$outputlangs	Langue de sortie
+	 * @return	array{address:string,zip:string,town:string,text:string}|null	null si pas de contact SHIPPING
+	 */
+	private function getOrderDeliveryAddress($commande, $outputlangs)
+	{
+		$key = $commande->ref;
+		if (array_key_exists($key, $this->sponge2Cache['delivery'] ?? array())) {
+			return $this->sponge2Cache['delivery'][$key];
+		}
+
+		$result = null;
+		$contacts = $commande->liste_contact(-1, 'external', 0, 'SHIPPING');
+		if (is_array($contacts) && count($contacts) > 0) {
+			$contact = new Contact($this->db);
+			if ($contact->fetch($contacts[0]['id']) > 0) {
+				$addrsource = $contact;
+				if (empty($contact->address) && empty($contact->town)) {
+					// Contact sans adresse propre : adresse de sa société (comme pdf_build_address)
+					$soc = new Societe($this->db);
+					if ($soc->fetch($contact->socid > 0 ? $contact->socid : $commande->socid) > 0) {
+						$addrsource = $soc;
+					}
+				}
+				$result = $this->buildAddressParts($addrsource, $outputlangs);
+				$name = trim($contact->getFullName($outputlangs, 1));
+				$result['text'] = implode(', ', array_filter(array($name, $result['text']), 'strlen'));
+			}
+		}
+
+		$this->sponge2Cache['delivery'][$key] = $result;
+		return $result;
+	}
+
+	/**
+	 * Adresse de facturation affichée dans « Adressé à » (même règle que _pagehead / pdf_build_address).
+	 *
+	 * @param	Facture		$object			Facture
+	 * @param	Translate	$outputlangs	Langue de sortie
+	 * @return	array{address:string,zip:string,town:string,text:string}
+	 */
+	private function getBillingAddressShown($object, $outputlangs)
+	{
+		$key = (int) $object->id;
+		if (isset($this->sponge2Cache['billing'][$key])) {
+			return $this->sponge2Cache['billing'][$key];
+		}
+
+		$parentcompany = $this->getBillingParentCompany($object);
+		$source = ($parentcompany !== null ? $parentcompany : $object->thirdparty);
+
+		$idcontacts = $object->getIdContact('external', 'BILLING');
+		if (count($idcontacts) > 0) {
+			$contact = new Contact($this->db);
+			if ($contact->fetch($idcontacts[0]) > 0) {
+				if (!empty($contact->address)) {
+					$source = $contact;
+				} elseif ($parentcompany === null && $contact->socid > 0 && $contact->socid != $object->thirdparty->id) {
+					$soc = new Societe($this->db);
+					if ($soc->fetch($contact->socid) > 0) {
+						$source = $soc;
+					}
+				}
+			}
+		}
+
+		$this->sponge2Cache['billing'][$key] = $this->buildAddressParts($source, $outputlangs);
+		return $this->sponge2Cache['billing'][$key];
+	}
+
+	/**
+	 * Adresse d'un tiers ou contact sur une ligne : « adresse, CP ville[, pays] ».
+	 *
+	 * @param	Societe|Contact		$source			Tiers ou contact
+	 * @param	Translate			$outputlangs	Langue de sortie
+	 * @return	array{address:string,zip:string,town:string,text:string}
+	 */
+	private function buildAddressParts($source, $outputlangs)
+	{
+		$address = trim(preg_replace('/\s*[\r\n]+\s*/', ', ', (string) $source->address));
+		$zip = trim((string) $source->zip);
+		$town = trim((string) $source->town);
+
+		$parts = array();
+		if ($address !== '') {
+			$parts[] = $address;
+		}
+		if (trim($zip.' '.$town) !== '') {
+			$parts[] = trim($zip.' '.$town);
+		}
+		if (!empty($source->country_code) && !empty($this->emetteur->country_code) && $source->country_code != $this->emetteur->country_code) {
+			$parts[] = $outputlangs->transnoentitiesnoconv('Country'.$source->country_code);
+		}
+
+		return array('address' => $address, 'zip' => $zip, 'town' => $town, 'text' => implode(', ', $parts));
+	}
+
+	/**
+	 * Clé de comparaison d'adresse : adresse + CP + ville, majuscules, sans accents, espaces compressés.
+	 *
+	 * @param	array{address:string,zip:string,town:string}	$addr	Adresse
+	 * @return	string
+	 */
+	private function normalizeAddressForCompare($addr)
+	{
+		$str = $addr['address'].' '.$addr['zip'].' '.$addr['town'];
+		$str = dol_strtoupper(dol_string_unaccent($str));
+		$str = preg_replace('/[\s,;.\-]+/u', ' ', $str);
+		return trim($str);
 	}
 
 	/**
