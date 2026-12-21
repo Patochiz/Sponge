@@ -2960,7 +2960,8 @@ class pdf_sponge2 extends ModelePDFFactures
 					}
 				}
 				$result = $this->buildAddressParts($addrsource, $outputlangs);
-				$name = trim($contact->getFullName($outputlangs, 1));
+				// Sans civilité : certains contacts de livraison ont une civilité « Adresse »
+				$name = trim($contact->getFullName($outputlangs, 0));
 				$result['text'] = implode(', ', array_filter(array($name, $result['text']), 'strlen'));
 			}
 		}
